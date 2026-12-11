@@ -252,6 +252,7 @@ Direct3DCreate9_t g_origDirect3DCreate9 = NULL;
 CreateDevice_t g_origCreateDevice = NULL;
 Reset_t g_origReset = NULL;
 Present_t g_origPresent = NULL;
+IDirect3DDevice9* volatile g_gameDevice = NULL; // the game's device, which we turned windowed
 
 const int VTBL_D3D9_CREATEDEVICE = 16;  // IDirect3D9::CreateDevice
 const int VTBL_DEVICE_RESET = 16;       // IDirect3DDevice9::Reset
@@ -320,7 +321,7 @@ void CopyResultBack(D3DPRESENT_PARAMETERS* gamePP, const D3DPRESENT_PARAMETERS& 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
                                         HWND overrideWnd, const RGNDATA* dirty) {
     HWND hWnd = g_gameWnd;
-    if (!UseLetterbox() || dst || overrideWnd || !hWnd ||
+    if (!UseLetterbox() || self != g_gameDevice || dst || overrideWnd || !hWnd ||
         g_backBufferWidth == 0 || g_backBufferHeight == 0) {
         return g_origPresent(self, src, dst, overrideWnd, dirty);
     }
@@ -371,9 +372,76 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDirect3DDevice9* self, const RECT* src,
     return hr;
 }
 
+// ---------------------------------------------------------------------------
+// Installing the hooks
+//
+// Windows' d3d9.dll starts its functions with a 2-byte "mov edi, edi" and leaves
+// 5 spare bytes before each one, so they can be hooked in place ("hot-patching").
+// Hooking the code itself catches every caller, including other mods (SA-MP,
+// overlays) that keep their own pointer to the original function. If a function
+// lacks that gap we fall back to replacing its entry in the object's vtable.
+// ---------------------------------------------------------------------------
+enum HookState { HOOK_NONE, HOOK_HOTPATCH, HOOK_VTABLE };
+
+bool HotPatch(BYTE* func, void* hook, void** orig) {
+    BYTE* gap = func - 5;
+    DWORD oldProtect;
+
+    if (func[0] == 0x8B && func[1] == 0xFF) { // mov edi, edi
+        for (int i = 0; i < 5; i++) {
+            if (gap[i] != 0xCC && gap[i] != 0x90) return false;
+        }
+        if (!VirtualProtect(gap, 7, PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
+        *orig = func + 2;                                   // the real code, past the 2-byte jump
+        gap[0] = 0xE9;                                      // jmp hook
+        *(DWORD*)(gap + 1) = (DWORD)((BYTE*)hook - func);   // relative to the end of the jmp
+        *(volatile WORD*)func = 0xF9EB;                     // jmp short back to the gap
+        VirtualProtect(gap, 7, oldProtect, &oldProtect);
+        FlushInstructionCache(GetCurrentProcess(), gap, 7);
+        return true;
+    }
+
+    if (func[0] == 0xEB && func[1] == 0xF9 && gap[0] == 0xE9) {
+        // Another mod already hooked it this way: call its hook as our "original"
+        BYTE* theirs = func + *(INT32*)(gap + 1);
+        if (theirs == (BYTE*)hook) return true;
+        if (!VirtualProtect(gap, 5, PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
+        *orig = theirs;
+        *(DWORD*)(gap + 1) = (DWORD)((BYTE*)hook - func);
+        VirtualProtect(gap, 5, oldProtect, &oldProtect);
+        FlushInstructionCache(GetCurrentProcess(), gap, 5);
+        Log("  (chained after another mod's hook at %p)", (void*)theirs);
+        return true;
+    }
+    return false;
+}
+
+void HookMethod(void* object, int index, void* hook, void** orig, HookState* state, const char* name) {
+    void** vtbl = *(void***)object;
+    void* target = vtbl[index];
+    if (target == hook || *state == HOOK_HOTPATCH) return;
+
+    if (*state == HOOK_NONE && HotPatch((BYTE*)target, hook, orig)) {
+        *state = HOOK_HOTPATCH;
+        Log("Hooked %s in d3d9 code at %p", name, target);
+        return;
+    }
+    // vtable fallback (also covers a new object whose vtable we haven't patched yet)
+    if (*state == HOOK_NONE) *orig = target;
+    else if (target != *orig) return; // some other function there; leave it alone
+    *state = HOOK_VTABLE;
+    PatchPointer(&vtbl[index], hook);
+    Log("Hooked %s via its vtable", name);
+}
+
+HookState g_createDeviceHook = HOOK_NONE, g_resetHook = HOOK_NONE, g_presentHook = HOOK_NONE;
+
 HRESULT STDMETHODCALLTYPE HookedReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* gamePP) {
+    // Only the game's device, and only when it asks for fullscreen
+    if (!gamePP || gamePP->Windowed || self != g_gameDevice) {
+        return g_origReset(self, gamePP);
+    }
     Log("IDirect3DDevice9::Reset");
-    if (!gamePP) return g_origReset(self, gamePP);
     D3DPRESENT_PARAMETERS pp = *gamePP;
     MakeWindowed(&pp, g_gameWnd);
     HRESULT hr = g_origReset(self, &pp);
@@ -385,8 +453,11 @@ HRESULT STDMETHODCALLTYPE HookedReset(IDirect3DDevice9* self, D3DPRESENT_PARAMET
 HRESULT STDMETHODCALLTYPE HookedCreateDevice(IDirect3D9* self, UINT adapter, D3DDEVTYPE type,
                                              HWND hFocusWindow, DWORD flags,
                                              D3DPRESENT_PARAMETERS* gamePP, IDirect3DDevice9** ppDevice) {
+    // Devices that already ask for a window (e.g. other mods' hidden probe devices) are left alone
+    if (!gamePP || gamePP->Windowed) {
+        return g_origCreateDevice(self, adapter, type, hFocusWindow, flags, gamePP, ppDevice);
+    }
     Log("IDirect3D9::CreateDevice");
-    if (!gamePP) return g_origCreateDevice(self, adapter, type, hFocusWindow, flags, gamePP, ppDevice);
     D3DPRESENT_PARAMETERS pp = *gamePP;
     MakeWindowed(&pp, hFocusWindow);
     HRESULT hr = g_origCreateDevice(self, adapter, type, hFocusWindow, flags, &pp, ppDevice);
@@ -394,17 +465,11 @@ HRESULT STDMETHODCALLTYPE HookedCreateDevice(IDirect3D9* self, UINT adapter, D3D
     Log("CreateDevice returned 0x%08lX", (unsigned long)hr);
 
     if (SUCCEEDED(hr) && ppDevice && *ppDevice) {
-        void** vtbl = *(void***)(*ppDevice);
-        if (vtbl[VTBL_DEVICE_RESET] != (void*)HookedReset) {
-            g_origReset = (Reset_t)vtbl[VTBL_DEVICE_RESET];
-            PatchPointer(&vtbl[VTBL_DEVICE_RESET], (void*)HookedReset);
-            Log("Hooked IDirect3DDevice9::Reset");
-        }
-        if (vtbl[VTBL_DEVICE_PRESENT] != (void*)HookedPresent) {
-            g_origPresent = (Present_t)vtbl[VTBL_DEVICE_PRESENT];
-            PatchPointer(&vtbl[VTBL_DEVICE_PRESENT], (void*)HookedPresent);
-            Log("Hooked IDirect3DDevice9::Present");
-        }
+        g_gameDevice = *ppDevice;
+        HookMethod(*ppDevice, VTBL_DEVICE_RESET, (void*)HookedReset, (void**)&g_origReset,
+                   &g_resetHook, "IDirect3DDevice9::Reset");
+        HookMethod(*ppDevice, VTBL_DEVICE_PRESENT, (void*)HookedPresent, (void**)&g_origPresent,
+                   &g_presentHook, "IDirect3DDevice9::Present");
     }
     return hr;
 }
@@ -413,12 +478,8 @@ IDirect3D9* WINAPI HookedDirect3DCreate9(UINT sdkVersion) {
     IDirect3D9* d3d = g_origDirect3DCreate9(sdkVersion);
     Log("Direct3DCreate9 returned %p", (void*)d3d);
     if (d3d) {
-        void** vtbl = *(void***)d3d;
-        if (vtbl[VTBL_D3D9_CREATEDEVICE] != (void*)HookedCreateDevice) {
-            g_origCreateDevice = (CreateDevice_t)vtbl[VTBL_D3D9_CREATEDEVICE];
-            PatchPointer(&vtbl[VTBL_D3D9_CREATEDEVICE], (void*)HookedCreateDevice);
-            Log("Hooked IDirect3D9::CreateDevice");
-        }
+        HookMethod(d3d, VTBL_D3D9_CREATEDEVICE, (void*)HookedCreateDevice, (void**)&g_origCreateDevice,
+                   &g_createDeviceHook, "IDirect3D9::CreateDevice");
     }
     return d3d;
 }
