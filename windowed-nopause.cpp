@@ -732,7 +732,14 @@ DWORD WINAPI BackgroundThread(LPVOID lpParam) {
                 }
             }
             
-            if (!isCursorVisible) {
+            if (g_userMoving) {
+                // The user is dragging the window: a clip would pull the cursor (and the
+                // window with it) down into the game area
+                if (isClipped) {
+                    ClipCursor(NULL);
+                    isClipped = false;
+                }
+            } else if (!isCursorVisible) {
                 RECT rect;
                 if (GetClientRect(g_gameWnd, &rect)) {
                     POINT topLeft = { rect.left, rect.top };
@@ -783,7 +790,13 @@ DWORD WINAPI BackgroundThread(LPVOID lpParam) {
                         }
                     }
                     
-                    if (clipRect.right > clipRect.left && clipRect.bottom > clipRect.top) {
+                    // Start clipping only once the cursor is inside the game area, so a
+                    // click on the title bar (to focus or drag the window) isn't yanked
+                    // into the game. Once clipped, keep following the window.
+                    POINT cursor;
+                    bool cursorInside = GetCursorPos(&cursor) && PtInRect(&clipRect, cursor);
+                    if ((isClipped || cursorInside) &&
+                        clipRect.right > clipRect.left && clipRect.bottom > clipRect.top) {
                         ClipCursor(&clipRect);
                         isClipped = true;
                     }
