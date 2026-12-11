@@ -10,7 +10,7 @@ WNDPROC g_oriWndProc = NULL;
 volatile LONG g_subclassed = 0;
 
 // ---------------------------------------------------------------------------
-// Settings (nopause.ini next to the .asi)
+// Settings (windowed-nopause.ini next to the .asi)
 // ---------------------------------------------------------------------------
 enum WindowMode {
     WINDOWMODE_OFF = 0,        // leave the game's own display mode alone
